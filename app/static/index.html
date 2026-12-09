@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speech to Text</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1c1f24; --muted:#6b7280; --accent:#4f46e5; --danger:#dc2626; --border:#e5e7eb; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111418; --card:#1a1e24; --text:#e8eaed; --muted:#9aa0a6; --border:#2b313a; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width: 900px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  button, select, input, textarea { font:inherit; color:inherit; background:var(--card); border:1px solid var(--border); border-radius:8px; padding:8px 12px; }
+  button { cursor:pointer; } button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.danger { color:var(--danger); } button.rec { background:var(--danger); border-color:var(--danger); color:#fff; }
+  #live { min-height:72px; margin-top:12px; padding:12px; border-radius:8px; background:var(--bg); white-space:pre-wrap; }
+  #status { color:var(--muted); font-size:13px; }
+  .tablewrap { overflow-x:auto; } table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); vertical-align:top; }
+  td.actions { white-space:nowrap; } textarea { width:100%; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🎙️ Speech to Text <span id="status"></span></h1>
+
+  <div class="card">
+    <div class="row">
+      <button id="btn" class="primary">Start recording</button>
+      <label>Language
+        <select id="lang">
+          <option value="auto">Auto (Hindi + English mix)</option>
+          <option value="hi">Hindi</option>
+          <option value="en">English</option>
+          <option value="kn">Kannada</option>
+          <option value="ta">Tamil</option>
+          <option value="te">Telugu</option>
+        </select>
+      </label>
+    </div>
+    <div id="live">Press “Start recording” and speak…</div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:8px">
+      <strong style="flex:1">Transcription history</strong>
+      <input id="search" placeholder="Search…">
+    </div>
+    <div class="row" style="margin-bottom:12px">
+      <textarea id="manual" rows="2" placeholder="Add a transcription manually…"></textarea>
+      <button id="add">Add</button>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>#</th><th>Text</th><th>Lang</th><th>Created</th><th></th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const api = "/api/transcriptions";
+let ws, ctx, stream, node, recording = false;
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+
+async function load() {
+  const r = await fetch(api + "?q=" + encodeURIComponent($("search").value));
+  const items = await r.json();
+  $("rows").innerHTML = items.map(i => `
+    <tr data-id="${i.id}">
+      <td>${i.id}</td>
+      <td class="text">${esc(i.text)}</td>
+      <td>${esc(i.language)}</td>
+      <td>${new Date(i.created_at + "Z").toLocaleString()}</td>
+      <td class="actions"><button data-a="edit">Edit</button> <button data-a="del" class="danger">Delete</button></td>
+    </tr>`).join("") || `<tr><td colspan="5">No transcriptions yet.</td></tr>`;
+}
+
+$("rows").addEventListener("click", async (e) => {
+  const a = e.target.dataset.a; if (!a) return;
+  const tr = e.target.closest("tr"); const id = tr.dataset.id;
+  if (a === "del") {
+    if (confirm("Delete this transcription?")) { await fetch(`${api}/${id}`, { method: "DELETE" }); load(); }
+  } else if (a === "edit") {
+    const td = tr.querySelector(".text"); const old = td.textContent;
+    td.innerHTML = `<textarea rows="3">${esc(old)}</textarea>`;
+    e.target.textContent = "Save"; e.target.dataset.a = "save";
+  } else if (a === "save") {
+    const text = tr.querySelector("textarea").value.trim();
+    if (text) await fetch(`${api}/${id}`, { method: "PUT", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ text }) });
+    load();
+  }
+});
+
+$("add").onclick = async () => {
+  const text = $("manual").value.trim(); if (!text) return;
+  await fetch(api, { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ text, language: "manual" }) });
+  $("manual").value = ""; load();
+};
+$("search").oninput = () => load();
+
+function toInt16(f32) {
+  const out = new Int16Array(f32.length);
+  for (let i = 0; i < f32.length; i++) { const s = Math.max(-1, Math.min(1, f32[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
+  return out.buffer;
+}
+
+async function start() {
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
+  catch { $("status").textContent = "Microphone permission denied"; return; }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws/transcribe?lang=${$("lang").value}`);
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    $("live").textContent = m.text || (m.type === "final" ? "(no speech detected)" : "…");
+    if (m.type === "final") { $("status").textContent = "saved"; load(); }
+  };
+  await new Promise((res) => (ws.onopen = res));
+  ctx = new AudioContext({ sampleRate: 16000 });
+  await ctx.audioWorklet.addModule("/static/pcm-worklet.js");
+  node = new AudioWorkletNode(ctx, "pcm-processor");
+  node.port.onmessage = (e) => ws.readyState === 1 && ws.send(toInt16(e.data));
+  ctx.createMediaStreamSource(stream).connect(node);
+  recording = true; $("btn").textContent = "Stop & save"; $("btn").className = "rec";
+  $("live").textContent = "Listening…"; $("status").textContent = "recording";
+}
+
+function stop() {
+  recording = false;
+  node && node.disconnect(); ctx && ctx.close(); stream && stream.getTracks().forEach(t => t.stop());
+  ws && ws.readyState === 1 && ws.send(JSON.stringify({ type: "stop" }));
+  $("btn").textContent = "Start recording"; $("btn").className = "primary"; $("status").textContent = "finalising…";
+}
+
+$("btn").onclick = () => (recording ? stop() : start());
+load();
+</script>
+</body>
+</html>
